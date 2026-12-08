@@ -1,3 +1,2 @@
-/engine/
-/superdoc.min.css
-/superdoc.min.js
+/node_modules/
+/dist/

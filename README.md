@@ -10,13 +10,14 @@ Point your coding agent at [`AGENTS.md`](AGENTS.md) to implement the field edit 
 
 ## Run locally
 
-Use your licensed SuperDoc browser build. Put its browser bundle and stylesheet at `superdoc.min.js` and `superdoc.min.css` in the repository root. Put the matching document engine assets under `engine/` in the layout expected by that build. Then start a static server from the repository root.
+Install Node.js 22.12 or later. From the repository root, install the pinned dependencies and start Vite.
 
 ```sh
-python3 -m http.server 8764 --bind 127.0.0.1
+npm ci
+npm run dev
 ```
 
-Open [localhost:8764](http://127.0.0.1:8764/). The hosted demo remains available for a quick walkthrough.
+Open [localhost:5173](http://localhost:5173/) or the URL Vite prints. Run `npm run build` to build the demo into `dist/`. SuperDoc installs its document engine as an npm dependency.
 
 ## Try it
 

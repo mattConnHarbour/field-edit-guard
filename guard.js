@@ -1,3 +1,9 @@
+import { SuperDoc } from 'superdoc';
+import 'superdoc/style.css';
+
+const sampleUrl = new URL('./linked-fields.docx', import.meta.url);
+document.querySelector('#download-fixture').href = sampleUrl.href;
+
 const status = document.querySelector('#status');
 const toggle = document.querySelector('#guard-enabled');
 const editorRoot = document.querySelector('#editor');
@@ -126,7 +132,7 @@ toggle.addEventListener('change', () => {
 });
 
 try {
-  const response = await fetch('./linked-fields.docx');
+  const response = await fetch(sampleUrl);
   if (!response.ok) throw new Error('Sample document could not be loaded.');
   const file = new File([await response.blob()], 'linked-fields.docx');
   new SuperDoc({

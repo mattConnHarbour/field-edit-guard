@@ -1,7 +1,6 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SuperDoc · Field edit guard</title>
-<link rel="stylesheet" href="./superdoc.min.css">
 <style>
 * { box-sizing: border-box; }
 body { margin: 0; background: #f3f5fa; color: #172339; font: 15px/1.55 system-ui, sans-serif; }
@@ -37,12 +36,10 @@ code { white-space: nowrap; font-size: .9em; }
         <li>Place the caret next to “Approved” and delete toward it.</li>
         <li>Select a phrase across the field and try deleting it, then try applying bold.</li>
       </ul>
-      <p style="margin:16px 0 0"><a href="./linked-fields.docx" download>Download the sample DOCX</a></p>
+      <p style="margin:16px 0 0"><a id="download-fixture" href="./linked-fields.docx" download="linked-fields.docx">Download the sample DOCX</a></p>
       <p style="margin:12px 0 0;font-size:13px;color:#4a5a74">Local prototype. Soft-wrap line deletion, drag and drop, and IME are outside this demo’s verified cases.</p>
     </aside>
   </div>
 </main>
-<script>window.SUPERDOC_ENGINE_CDN_BASE_URL = new URL("./engine", location.href).href;</script>
-<script src="./superdoc.min.js"></script>
-<script type="module" src="./guard.js?v=3"></script>
+<script type="module" src="./guard.js"></script>
 </html>
