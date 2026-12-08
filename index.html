@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SuperDoc · Field edit guard</title>
+<link rel="stylesheet" href="./superdoc.min.css">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: #f3f5fa; color: #172339; font: 15px/1.55 system-ui, sans-serif; }
+main { max-width: 1320px; margin: 0 auto; padding: 34px 28px; }
+h1 { margin: 0 0 6px; font-size: clamp(27px, 5vw, 40px); line-height: 1.15; letter-spacing: -.04em; }
+h2 { font-size: 17px; margin: 0 0 10px; }
+p { margin: 0 0 16px; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 295px; gap: 22px; align-items: start; }
+.editor { overflow: auto; max-height: 78vh; background: #e9edf6; border: 1px solid #d6deec; border-radius: 16px; }
+#toolbar { background: #fff; min-height: 40px; }
+#editor { min-height: 400px; padding-top: 16px; }
+aside { padding: 20px; border-radius: 16px; background: white; border: 1px solid #d6deec; }
+label { display: flex; gap: 8px; align-items: center; font-weight: 650; }
+output { display: block; min-height: 65px; margin: 14px 0 20px; padding: 10px 12px; border-radius: 9px; background: #f1f5fc; }
+output[data-kind="blocked"] { background: #fff1e5; color: #842d12; }
+ul { padding-left: 20px; margin: 0; }
+li + li { margin-top: 7px; }
+a { color: #254b99; }
+code { white-space: nowrap; font-size: .9em; }
+@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } aside { grid-row: 1; } }
+</style>
+<main>
+  <h1>Field edit guard</h1>
+  <p>Protect linked text in SuperDoc while keeping the formatting toolbar available.</p>
+  <div class="layout">
+    <section class="editor" aria-label="SuperDoc editor"><div id="toolbar"></div><div id="editor"></div></section>
+    <aside>
+      <label><input id="guard-enabled" type="checkbox" checked disabled> Guard linked values</label>
+      <output id="status" aria-live="polite">Opening the sample…</output>
+      <h2>Try it</h2>
+      <ul>
+        <li>Type inside “Approved”, then type in the ordinary paragraph.</li>
+        <li>Place the caret next to “Approved” and delete toward it.</li>
+        <li>Select a phrase across the field and try deleting it, then try applying bold.</li>
+      </ul>
+      <p style="margin:16px 0 0"><a href="./linked-fields.docx" download>Download the sample DOCX</a></p>
+      <p style="margin:12px 0 0;font-size:13px;color:#4a5a74">Local prototype. Soft-wrap line deletion, drag and drop, and IME are outside this demo’s verified cases.</p>
+    </aside>
+  </div>
+</main>
+<script>window.SUPERDOC_ENGINE_CDN_BASE_URL = new URL("./engine", location.href).href;</script>
+<script src="./superdoc.min.js"></script>
+<script type="module" src="./guard.js?v=3"></script>
+</html>
