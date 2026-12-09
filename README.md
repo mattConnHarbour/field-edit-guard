@@ -6,6 +6,8 @@ A single-editor SuperDoc demo that uses real `sdtLocked` inline content controls
 
 ## Use it in your app
 
+The public selection reads can briefly agree on an outdated caret. In the hosted demo, immediate Backspace after extending a selection with Shift–Right can still clear a protected field. Treat the keyboard-selection guard as a prototype.
+
 Point your coding agent at [`AGENTS.md`](AGENTS.md) to implement the field edit guard in your SuperDoc app. It explains which code to reuse, how to connect it to your editor, and what to verify.
 
 ## Run locally
