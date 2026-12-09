@@ -4,7 +4,7 @@ import { expect, test } from '@playwright/test';
 const field = (page, id = '6101') => page.locator('.superdoc-text-run[data-sdt-tag="protected-' + id + '"]');
 const status = page => page.locator('#status');
 
-async function peers(browser, baseURL, sample) {
+async function peers(browser, baseURL, sample = 'small') {
   const room = randomUUID();
   const contexts = [];
   try {
@@ -14,7 +14,7 @@ async function peers(browser, baseURL, sample) {
       contexts.push(context);
       const page = await context.newPage();
       const url = new URL(baseURL);
-      url.search = new URLSearchParams({ room, user, mode, ...(sample ? { sample } : {}) });
+      url.search = new URLSearchParams({ room, user, mode, ...(sample === 'small' ? { sample } : {}) });
       await page.goto(url.href);
       for (let attempt = 0; mode === 'join' && attempt < 2; attempt += 1) {
         await expect(page.locator('#room-status')).toHaveText(/Connected|Could not connect/, { timeout: 15_000 });
@@ -51,6 +51,18 @@ async function paragraphText(page, blockId) {
     const { node } = await window.demoEditor.doc.getNode({ kind: 'block', nodeType: 'paragraph', nodeId });
     return node.paragraph.inlines.map(inline => inline.run?.text ?? '').join('');
   }, blockId);
+}
+
+async function delaySelectionRead(page) {
+  await page.evaluate(() => {
+    const api = window.demoEditor.doc.selection;
+    const read = api.current;
+    const gate = new Promise(resolve => { window.releaseSelectionRead = resolve; });
+    api.current = async (...args) => {
+      await gate;
+      return read(...args);
+    };
+  });
 }
 
 test('both peers can type in ordinary text and both guards reject typing into a field', async ({ browser, baseURL }) => {
@@ -202,15 +214,7 @@ test('a key pressed before a click settles cannot change a protected result', as
   const { pages: [a, b], close } = await peers(browser, baseURL, 'large');
   try {
     await select(a, '00123001', 5);
-    await a.evaluate(() => {
-      const api = window.demoEditor.doc.selection;
-      const read = api.current;
-      const gate = new Promise(resolve => { window.releaseSelectionRead = resolve; });
-      api.current = async (...args) => {
-        await gate;
-        return read(...args);
-      };
-    });
+    await delaySelectionRead(a);
     await field(a, 'ACC-001').click();
     await expect(a.locator('#editor')).toHaveAttribute('aria-busy', 'true');
     await a.keyboard.press('x');
@@ -229,6 +233,38 @@ test('a key pressed before a click settles cannot change a protected result', as
     await a.keyboard.press('x');
     for (const page of [a, b]) {
       await expect.poll(() => paragraphText(page, '00123001')).toBe('xOpening notes. Add a summary here.');
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('immediate Backspace and typing cannot edit a keyboard-selected field', async ({ browser, baseURL }) => {
+  const { pages: [a, b], close } = await peers(browser, baseURL, 'large');
+  try {
+    const control = await a.evaluate(() => window.demoEditor.doc.contentControls.get({
+      target: { kind: 'inline', nodeType: 'sdt', nodeId: '12001' },
+    }));
+    const { blockId, offset } = control.selectionTarget.start;
+    await select(a, blockId, offset);
+    await delaySelectionRead(a);
+    for (let i = 0; i < control.text.length; i += 1) await a.keyboard.press('Shift+ArrowRight');
+    await a.keyboard.press('Backspace');
+    await expect(status(a)).toHaveText('The keyboard selection is updating. Try the edit again.');
+    await a.keyboard.press('x');
+    await expect(status(a)).toHaveText('The keyboard selection is updating. Try the edit again.');
+
+    await a.evaluate(() => window.releaseSelectionRead());
+    await expect(a.locator('#editor')).not.toHaveAttribute('aria-busy', 'true');
+    await expect.poll(() => a.evaluate(() => window.demoSuperdoc.ui.selection.current()?.selectionTarget?.end?.offset))
+      .toBe(control.selectionTarget.end.offset);
+    for (const key of ['Backspace', 'x']) {
+      await a.keyboard.press(key);
+      await expect(status(a)).toHaveText('Blocked · This edit would change “ACC-001”.');
+    }
+    for (const page of [a, b]) {
+      expect(await paragraphText(page, blockId)).toBe('Result: Approved');
+      expect(await page.evaluate(async target => (await window.demoEditor.doc.contentControls.get({ target })).text, control.target)).toBe('Approved');
     }
   } finally {
     await close();

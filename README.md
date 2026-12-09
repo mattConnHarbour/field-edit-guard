@@ -2,7 +2,7 @@
 
 A single-editor SuperDoc demo that uses real `sdtLocked` inline content controls. The browser guard blocks text edits that would change linked values and leaves the built-in formatting tools available.
 
-[Open the hosted demo](https://5cd365fe.field-edit-guard.pages.dev/)
+[Open the hosted demo](https://demo.field-edit-guard.pages.dev/)
 
 ## Use it in your app
 
@@ -27,7 +27,7 @@ Run `npm test` with Google Chrome installed to exercise the guard in two isolate
 
 ## Large audit report
 
-Choose **Open the large audit report** to load a synthetic report with 384 protected result fields across six tables, plus editable reviewer notes. The two editor links carry that sample into a shared room. It models the lower end of Fieldguide’s reported field count.
+The demo opens a synthetic report with 384 protected result fields across six tables, plus editable reviewer notes. Choose **Open the small sample** for the two-field example. The two local editor links carry the current sample into a shared room. The large report models the lower end of Fieldguide’s reported field count.
 
 Run `npm test -- -g 'large report'` to run the two-editor scenario on this fixture. Regenerate the fixture with `python3 scripts/build_large_report.py`.
 
@@ -38,4 +38,4 @@ Run `npm test -- -g 'large report'` to run the two-editor scenario on this fixtu
 - Select text across the field and apply Bold. Formatting should still work.
 - Disable the guard and type inside the field to see what the native SDT lock allows on its own.
 
-The application is in [`guard.js`](guard.js) and [`index.html`](index.html). The sample document is synthetic. The guard uses the public selection and Document APIs. It refreshes a paragraph’s cached ranges when a change record identifies it, and falls back to a full refresh when it can’t identify the affected paragraphs safely. You can keep editing unrelated paragraphs during a scoped refresh. After a click, the guard blocks edits until the public selection snapshot matches the selection read from the editor. A very fast keystroke may need to be retried. Input can also pause while a local change record is being read or a full refresh is pending. Plain typing at either edge of a single protected field is redirected outside it. Other boundary edits keep the conservative rule. Soft-wrap line deletion, drag-and-drop, and IME are outside the verified scope.
+The application is in [`guard.js`](guard.js) and [`index.html`](index.html). The sample document is synthetic. The guard uses the public selection and Document APIs. It refreshes a paragraph’s cached ranges when a change record identifies it, and falls back to a full refresh when it can’t identify the affected paragraphs safely. You can keep editing unrelated paragraphs during a scoped refresh. After a click or a keyboard selection shortcut, the guard blocks edits until the public selection snapshot matches the selection read from the editor. A very fast keystroke may need to be retried. Input can also pause while a local change record is being read or a full refresh is pending. Plain typing at either edge of a single protected field is redirected outside it. Other boundary edits keep the conservative rule. Soft-wrap line deletion, drag-and-drop, and IME are outside the verified scope.

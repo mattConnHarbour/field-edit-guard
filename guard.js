@@ -8,7 +8,7 @@ const roomPanel = document.querySelector('#collaboration');
 const roomStatus = document.querySelector('#room-status');
 const params = new URLSearchParams(location.search);
 const local = ['localhost', '127.0.0.1'].includes(location.hostname);
-const largeReport = params.get('sample') === 'large';
+const largeReport = params.get('sample') !== 'small';
 const sampleUrl = largeReport
   ? new URL('./large-audit-report.docx', import.meta.url)
   : new URL('./linked-fields.docx', import.meta.url);
@@ -38,13 +38,13 @@ let refreshPromise;
 let changeSequence = 0;
 let localChangeSequence = 0;
 let refreshErrorSequence = 0;
-let pointerSelection;
+let pendingSelection;
 let boundaryWrite;
 
 if (local) {
   const roomId = room ?? crypto.randomUUID();
   const roomLink = (user, mode) => '?' + new URLSearchParams({
-    room: roomId, user, mode, ...(largeReport ? { sample: 'large' } : {}),
+    room: roomId, user, mode, ...(largeReport ? {} : { sample: 'small' }),
   });
   document.querySelector('#create-room').href = roomLink('A', room ? 'join' : 'create');
   document.querySelector('#join-room').href = roomLink('B', 'join');
@@ -52,9 +52,10 @@ if (local) {
   roomPanel.hidden = false;
 }
 if (largeReport) {
-  document.querySelector('#sample-switch').textContent = 'Open the small sample';
-  document.querySelector('#sample-switch').href = './';
   document.querySelector('#try-first').textContent = 'Type inside the Approved result in row ACC-001, then type in its Reviewer notes cell.';
+} else {
+  document.querySelector('#sample-switch').textContent = 'Open the large audit report';
+  document.querySelector('#sample-switch').href = './';
 }
 
 function report(message, kind = '') {
@@ -255,33 +256,39 @@ function selectionEndpoints(selection) {
   return target ? JSON.stringify([target.start, target.end]) : null;
 }
 
-function settlePointerSelection(snapshot) {
-  if (pointerSelection?.checked && snapshot.status === 'ready' &&
-      selectionEndpoints(snapshot) === pointerSelection.endpoints) {
-    pointerSelection = undefined;
+function settleSelection(snapshot) {
+  if (pendingSelection?.checked && snapshot.status === 'ready' &&
+      selectionEndpoints(snapshot) === pendingSelection.endpoints) {
+    pendingSelection = undefined;
     editorRoot.removeAttribute('aria-busy');
   }
 }
 
-function readPointerSelection() {
-  const pending = pointerSelection;
-  if (!pending?.released || pending.reading) return;
+function readPendingSelection() {
+  const pending = pendingSelection;
+  if (!pending?.canRead || pending.reading) return;
   pending.reading = true;
-  // Wait until the pointer event has finished dispatching to SuperDoc.
+  // Read after the input event has finished dispatching to SuperDoc.
   setTimeout(async () => {
-    if (pointerSelection !== pending) return;
+    if (pendingSelection !== pending) return;
     try {
       const selection = await editor.doc.selection.current();
-      if (pointerSelection !== pending) return;
+      if (pendingSelection !== pending) return;
       pending.endpoints = selectionEndpoints(selection);
       pending.checked = true;
-      settlePointerSelection(selectionApi.getSnapshot());
+      settleSelection(selectionApi.getSnapshot());
     } catch (error) {
       console.error(error);
     } finally {
       pending.reading = false;
     }
   }, 0);
+}
+
+function beginSelectionChange(change) {
+  pendingSelection = change;
+  editorRoot.setAttribute('aria-busy', 'true');
+  readPendingSelection();
 }
 
 function deletionRange(text, caret, action) {
@@ -310,9 +317,11 @@ function deletionRange(text, caret, action) {
 function guard(event, action, text) {
   if (!toggle.checked || !editor || !(event.target instanceof Node) || !editorRoot.contains(event.target)) return;
 
-  if (pointerSelection) {
-    readPointerSelection();
-    blockInput(event, 'The caret is moving. Try the edit again.');
+  if (pendingSelection) {
+    readPendingSelection();
+    blockInput(event, pendingSelection.kind === 'keyboard'
+      ? 'The keyboard selection is updating. Try the edit again.'
+      : 'The caret is moving. Try the edit again.');
     return;
   }
   if (boundaryWrite) {
@@ -377,14 +386,13 @@ function guard(event, action, text) {
 window.addEventListener('pointerdown', event => {
   if (event.isPrimary && event.button === 0) boundaryWrite = undefined;
   if (!editor || !event.isPrimary || event.button !== 0 || !(event.target instanceof Node) || !editorRoot.contains(event.target)) return;
-  pointerSelection = { id: event.pointerId, released: false, reading: false, checked: false };
-  editorRoot.setAttribute('aria-busy', 'true');
+  beginSelectionChange({ kind: 'pointer', id: event.pointerId, canRead: false });
 }, { capture: true });
 
 function finishPointerSelection(event) {
-  if (!pointerSelection || pointerSelection.id !== event.pointerId) return;
-  pointerSelection.released = true;
-  readPointerSelection();
+  if (pendingSelection?.kind !== 'pointer' || pendingSelection.id !== event.pointerId) return;
+  pendingSelection.canRead = true;
+  readPendingSelection();
 }
 
 window.addEventListener('pointerup', finishPointerSelection, { capture: true });
@@ -392,8 +400,14 @@ window.addEventListener('pointercancel', finishPointerSelection, { capture: true
 
 window.addEventListener('keydown', event => {
   if (event.isComposing) return;
-  if (/^(Arrow|Home|End|Page)/.test(event.key) || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a')) {
+  const movesCaret = /^(Arrow|Home|End|Page)/.test(event.key);
+  const selectsAll = (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'a';
+  if (movesCaret || selectsAll) {
     boundaryWrite = undefined;
+    if (editor && event.target instanceof Node && editorRoot.contains(event.target) &&
+        (selectsAll || event.shiftKey || pendingSelection?.kind === 'keyboard')) {
+      beginSelectionChange({ kind: 'keyboard', canRead: true });
+    }
   }
   if (event.key === 'Backspace' || event.key === 'Delete') {
     if (event.metaKey && (event.key !== 'Backspace' || event.ctrlKey || event.altKey || event.shiftKey)) return;
@@ -439,7 +453,7 @@ try {
     async onReady({ superdoc }) {
       editor = superdoc.activeEditor;
       selectionApi = superdoc.ui.selection;
-      selectionApi.observe(settlePointerSelection);
+      selectionApi.observe(settleSelection);
       superdoc.ui.document.onChange(change => {
         if (change.cause !== 'remote') return;
         changeSequence += 1;
