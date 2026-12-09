@@ -30,14 +30,16 @@ let editor;
 let selectionApi;
 let fieldCache = new Map();
 const dirtyBlocks = new Map();
-const readingBlocks = new Set();
+const readingBlocks = new Map();
 let cursor;
 let needsFullRefresh = true;
 let localChangesPending = false;
 let refreshPromise;
 let changeSequence = 0;
 let localChangeSequence = 0;
+let refreshErrorSequence = 0;
 let pointerSelection;
+let boundaryWrite;
 
 if (local) {
   const roomId = room ?? crypto.randomUUID();
@@ -67,12 +69,12 @@ async function readFieldBlocks(blockId) {
     const page = blockId
       ? await doc.contentControls.listInRange({ startBlockId: blockId, endBlockId: blockId, offset, limit: 100 })
       : await doc.contentControls.list({ offset, limit: 100 });
-    for (const { selectionTarget: range, properties } of page.items) {
+    for (const { selectionTarget: range, properties, target } of page.items) {
       if (!properties.tag?.startsWith('protected-') || range?.start.kind !== 'text' || range.end.kind !== 'text') continue;
       const block = range.start.blockId;
       if (block !== range.end.blockId || (blockId && block !== blockId)) continue;
       const fields = grouped.get(block) ?? [];
-      fields.push({ start: range.start.offset, end: range.end.offset, name: properties.alias });
+      fields.push({ start: range.start.offset, end: range.end.offset, name: properties.alias, target });
       grouped.set(block, fields);
     }
     offset += page.items.length;
@@ -129,13 +131,13 @@ async function readFields() {
 }
 
 function reportRefreshError(error) {
+  refreshErrorSequence += 1;
   needsFullRefresh = true;
   report('Could not read the linked fields. Try the edit again.', 'blocked');
   console.error(error);
 }
 
 async function refreshBlock(block, sequence) {
-  readingBlocks.add(block);
   try {
     const refreshed = await readFieldBlocks(block);
     if (!needsFullRefresh && !localChangesPending && dirtyBlocks.get(block) === sequence) {
@@ -165,16 +167,87 @@ function refreshFields() {
     });
   } else {
     for (const [block, sequence] of dirtyBlocks) {
-      if (!readingBlocks.has(block)) void refreshBlock(block, sequence);
+      if (!readingBlocks.has(block)) readingBlocks.set(block, refreshBlock(block, sequence));
     }
   }
   return refreshPromise;
 }
 
+async function waitForBoundaryCache(write) {
+  const errorSequence = refreshErrorSequence;
+  // Keep accepting printable keys while this write's new field offset is read back.
+  dirtyBlocks.set(write.blockId, ++changeSequence);
+  while (boundaryWrite === write && (needsFullRefresh || localChangesPending || dirtyBlocks.has(write.blockId))) {
+    const pending = refreshFields() ?? readingBlocks.get(write.blockId);
+    if (!pending) throw new Error('Could not refresh the field after typing.');
+    await pending;
+    if (errorSequence !== refreshErrorSequence) throw new Error('Could not refresh the field after typing.');
+  }
+}
+
 function blockInput(event, message) {
+  cancelInput(event);
+  report(message, 'blocked');
+}
+
+function cancelInput(event) {
   event.preventDefault();
   event.stopImmediatePropagation();
-  report(message, 'blocked');
+}
+
+async function writeAtFieldEdge(write) {
+  const { doc } = editor;
+  const boundary = { target: write.target, edge: write.edge };
+  try {
+    let { offset } = write;
+    let { revision } = await doc.info();
+    if (boundaryWrite !== write) return;
+    const placement = await selectionApi.placeAroundContentControl(boundary);
+    if (!placement.ok) throw new Error('Could not place the caret outside the field.');
+
+    while (boundaryWrite === write && write.text) {
+      const selection = await doc.selection.current();
+      if (boundaryWrite !== write) return;
+      const target = selection?.selectionTarget;
+      if (!selection?.empty || target?.start.kind !== 'text' ||
+          target.start.blockId !== write.blockId || target.start.offset !== offset) {
+        throw new Error('The field boundary moved before the edit.');
+      }
+
+      const text = write.text;
+      write.text = '';
+      const result = await doc.insert({ target, value: text }, { expectedRevision: revision });
+      if (!result.success) throw new Error('Could not insert the text outside the field: ' + (result.failure?.code ?? 'unknown'));
+      if (boundaryWrite !== write) return;
+
+      const end = result.effects?.insertedText?.at(-1)?.selectionTarget?.end;
+      if (end?.kind !== 'text' || end.blockId !== write.blockId) {
+        report('Text inserted. Click after it to keep typing.');
+        return;
+      }
+      // A prefix moves the field start. Keep the caret on its outside edge.
+      const moved = write.edge === 'before'
+        ? await selectionApi.placeAroundContentControl(boundary)
+        : await selectionApi.applyAndWait({ kind: 'selection', start: end, end });
+      if (boundaryWrite !== write) return;
+      if (!moved.ok) {
+        console.error('Could not advance past the inserted text: ' + moved.reason);
+        report('Text inserted. Click after it to keep typing.');
+        return;
+      }
+      offset = end.offset;
+      if (!write.text) await waitForBoundaryCache(write);
+      if (write.text) ({ revision } = await doc.info());
+    }
+    if (boundaryWrite === write) report('Allowed · Text inserted ' + write.edge + ' the linked field.');
+  } catch (error) {
+    if (boundaryWrite === write) {
+      console.error(error);
+      report('Could not insert outside the field. Try typing again.', 'blocked');
+    }
+  } finally {
+    if (boundaryWrite === write) boundaryWrite = undefined;
+  }
 }
 
 function selectionEndpoints(selection) {
@@ -234,12 +307,21 @@ function deletionRange(text, caret, action) {
   return { start: neighbor.index, end: neighbor.index + neighbor.segment.length };
 }
 
-function guard(event, action) {
+function guard(event, action, text) {
   if (!toggle.checked || !editor || !(event.target instanceof Node) || !editorRoot.contains(event.target)) return;
 
   if (pointerSelection) {
     readPointerSelection();
     blockInput(event, 'The caret is moving. Try the edit again.');
+    return;
+  }
+  if (boundaryWrite) {
+    if (text) {
+      cancelInput(event);
+      boundaryWrite.text += text;
+    } else {
+      blockInput(event, 'Finishing the edit outside the linked field. Try again.');
+    }
     return;
   }
 
@@ -257,6 +339,22 @@ function guard(event, action) {
   }
 
   const insertion = action.startsWith('insert');
+  const [point] = segments;
+  if (text && segments.length === 1 && point.range.start === point.range.end) {
+    const offset = point.range.start;
+    const fields = fieldCache.get(point.blockId)?.fields ?? [];
+    const touching = fields.filter(field => offset >= field.start && offset <= field.end);
+    const [field] = touching;
+    if (touching.length === 1 && field.target?.kind === 'inline' && field.start !== field.end &&
+        (field.start === offset || field.end === offset)) {
+      cancelInput(event);
+      const edge = field.start === offset ? 'before' : 'after';
+      boundaryWrite = { blockId: point.blockId, offset, target: field.target, edge, text };
+      void writeAtFieldEdge(boundaryWrite);
+      return;
+    }
+  }
+
   const hit = segments.map(({ blockId, range }) => {
     const entry = fieldCache.get(blockId);
     if (!entry) return undefined;
@@ -264,7 +362,7 @@ function guard(event, action) {
       return entry.fields.find(field => range.start < field.end && range.end > field.start);
     }
     if (insertion) {
-      // At exact edges, this prototype errs on the side of protecting the value.
+      // Other boundary edits keep the conservative protection rule.
       return entry.fields.find(field => range.start >= field.start && range.start <= field.end);
     }
     if (!action.endsWith('Backward') && !action.endsWith('Forward')) return undefined;
@@ -277,6 +375,7 @@ function guard(event, action) {
 }
 
 window.addEventListener('pointerdown', event => {
+  if (event.isPrimary && event.button === 0) boundaryWrite = undefined;
   if (!editor || !event.isPrimary || event.button !== 0 || !(event.target instanceof Node) || !editorRoot.contains(event.target)) return;
   pointerSelection = { id: event.pointerId, released: false, reading: false, checked: false };
   editorRoot.setAttribute('aria-busy', 'true');
@@ -293,6 +392,9 @@ window.addEventListener('pointercancel', finishPointerSelection, { capture: true
 
 window.addEventListener('keydown', event => {
   if (event.isComposing) return;
+  if (/^(Arrow|Home|End|Page)/.test(event.key) || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a')) {
+    boundaryWrite = undefined;
+  }
   if (event.key === 'Backspace' || event.key === 'Delete') {
     if (event.metaKey && (event.key !== 'Backspace' || event.ctrlKey || event.altKey || event.shiftKey)) return;
     const direction = event.key === 'Backspace' ? 'Backward' : 'Forward';
@@ -304,14 +406,17 @@ window.addEventListener('keydown', event => {
   // SuperDoc also dispatches printable keys directly from keydown.
   // Leave modifier shortcuts such as Bold to the editor.
   if (!event.metaKey && !event.ctrlKey && event.key.length === 1) {
-    guard(event, 'insertText');
+    guard(event, 'insertText', event.key);
   } else if (event.key === 'Enter') {
     guard(event, 'insertParagraph');
   }
 }, { capture: true });
 
 window.addEventListener('beforeinput', event => {
-  if (/^(insert|delete)/.test(event.inputType)) guard(event, event.inputType);
+  if (/^(insert|delete)/.test(event.inputType)) {
+    const text = event.inputType === 'insertText' && !event.isComposing ? event.data : undefined;
+    guard(event, event.inputType, text);
+  }
 }, { capture: true });
 window.addEventListener('cut', event => guard(event, 'deleteByCut'), { capture: true });
 window.addEventListener('paste', event => guard(event, 'insertFromPaste'), { capture: true });

@@ -234,3 +234,61 @@ test('a key pressed before a click settles cannot change a protected result', as
     await close();
   }
 });
+
+test('typing at the end of a protected value continues outside it', async ({ browser, baseURL }) => {
+  const { pages: [a, b], close } = await peers(browser, baseURL, 'large');
+  try {
+    const control = await a.evaluate(async () => {
+      const { items } = await window.demoEditor.doc.contentControls.list({ limit: 1000 });
+      return items.find(item => item.properties.tag === 'protected-ACC-001');
+    });
+    const { blockId, offset } = control.selectionTarget.end;
+    await select(a, blockId, offset - 1);
+    await a.keyboard.press('ArrowRight');
+    await expect.poll(() => a.evaluate(() => window.demoSuperdoc.ui.selection.current()?.selectionTarget?.start?.offset))
+      .toBe(offset);
+    await a.keyboard.type(',ok');
+
+    for (const page of [a, b]) {
+      await expect.poll(() => paragraphText(page, blockId)).toBe('Result: Approved,ok');
+      expect(await page.evaluate(async target => (await window.demoEditor.doc.contentControls.get({ target })).text, control.target)).toBe('Approved');
+    }
+    await expect.poll(() => a.evaluate(() => window.demoSuperdoc.ui.selection.current()?.selectionTarget?.start?.offset))
+      .toBe(offset + 3);
+    await a.keyboard.press('!');
+    for (const page of [a, b]) {
+      await expect.poll(() => paragraphText(page, blockId)).toBe('Result: Approved,ok!');
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('typing at the front of a protected value keeps inserting before it', async ({ browser, baseURL }) => {
+  const { pages: [a, b], close } = await peers(browser, baseURL, 'large');
+  try {
+    const control = await a.evaluate(async () => {
+      const { items } = await window.demoEditor.doc.contentControls.list({ limit: 1000 });
+      return items.find(item => item.properties.tag === 'protected-ACC-001');
+    });
+    const { blockId, offset } = control.selectionTarget.start;
+    await select(a, blockId, offset + 1);
+    await a.keyboard.press('ArrowLeft');
+    await expect.poll(() => a.evaluate(() => window.demoSuperdoc.ui.selection.current()?.selectionTarget?.start?.offset))
+      .toBe(offset);
+    await a.keyboard.type('ok ');
+    for (const page of [a, b]) {
+      await expect.poll(() => paragraphText(page, blockId)).toBe('Result: ok Approved');
+    }
+    await expect(status(a)).toHaveText('Allowed · Text inserted before the linked field.');
+    await expect.poll(() => a.evaluate(() => window.demoSuperdoc.ui.selection.current()?.selectionTarget?.start?.offset))
+      .toBe(offset + 3);
+    await a.keyboard.type('then ');
+    for (const page of [a, b]) {
+      await expect.poll(() => paragraphText(page, blockId)).toBe('Result: ok then Approved');
+      expect(await page.evaluate(async target => (await window.demoEditor.doc.contentControls.get({ target })).text, control.target)).toBe('Approved');
+    }
+  } finally {
+    await close();
+  }
+});
