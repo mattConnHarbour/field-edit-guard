@@ -8,13 +8,17 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:collab": "node collaboration-server.js",
     "build": "vite build --base=./",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "playwright test"
   },
   "dependencies": {
     "superdoc": "2.39.0"
   },
   "devDependencies": {
+    "@hocuspocus/server": "2.15.3",
+    "@playwright/test": "1.64.0",
     "vite": "8.4.2"
   }
 }

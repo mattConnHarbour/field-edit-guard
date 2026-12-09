@@ -1,53 +1,214 @@
 import { SuperDoc } from 'superdoc';
 import 'superdoc/style.css';
 
-const sampleUrl = new URL('./linked-fields.docx', import.meta.url);
-document.querySelector('#download-fixture').href = sampleUrl.href;
-
 const status = document.querySelector('#status');
 const toggle = document.querySelector('#guard-enabled');
 const editorRoot = document.querySelector('#editor');
+const roomPanel = document.querySelector('#collaboration');
+const roomStatus = document.querySelector('#room-status');
+const params = new URLSearchParams(location.search);
+const local = ['localhost', '127.0.0.1'].includes(location.hostname);
+const largeReport = params.get('sample') === 'large';
+const sampleUrl = largeReport
+  ? new URL('./large-audit-report.docx', import.meta.url)
+  : new URL('./linked-fields.docx', import.meta.url);
+const sampleName = largeReport ? 'large-audit-report.docx' : 'linked-fields.docx';
+const download = document.querySelector('#download-fixture');
+download.href = sampleUrl.href;
+download.download = sampleName;
+const room = local ? params.get('room') : null;
+const name = params.get('user') === 'B' ? 'Editor B' : 'Editor A';
+const roomMode = params.get('mode') === 'create' ? 'create' : 'join';
+const collaboration = room ? {
+  providerType: 'hocuspocus',
+  documentId: room,
+  roomMode,
+  serverUrl: 'ws://127.0.0.1:8768',
+} : undefined;
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 let editor;
-let snapshot;
-let reading = false;
+let selectionApi;
+let fieldCache = new Map();
+const dirtyBlocks = new Map();
+const readingBlocks = new Set();
+let cursor;
+let needsFullRefresh = true;
+let localChangesPending = false;
+let refreshPromise;
+let changeSequence = 0;
+let localChangeSequence = 0;
+let pointerSelection;
+
+if (local) {
+  const roomId = room ?? crypto.randomUUID();
+  const roomLink = (user, mode) => '?' + new URLSearchParams({
+    room: roomId, user, mode, ...(largeReport ? { sample: 'large' } : {}),
+  });
+  document.querySelector('#create-room').href = roomLink('A', room ? 'join' : 'create');
+  document.querySelector('#join-room').href = roomLink('B', 'join');
+  roomStatus.textContent = room ? 'Connecting as ' + name + '…' : 'Open Editor A first, then join from Editor B.';
+  roomPanel.hidden = false;
+}
+if (largeReport) {
+  document.querySelector('#sample-switch').textContent = 'Open the small sample';
+  document.querySelector('#sample-switch').href = './';
+  document.querySelector('#try-first').textContent = 'Type inside the Approved result in row ACC-001, then type in its Reviewer notes cell.';
+}
 
 function report(message, kind = '') {
   status.textContent = message;
   status.dataset.kind = kind;
 }
 
-async function refreshFields() {
-  if (reading) return;
-  reading = true;
-  try {
-    const revision = editor.host.getDocumentVersion();
-    const result = await editor.doc.contentControls.list({ limit: 100 });
-    const entries = result.items.filter(({ properties }) => properties.tag?.startsWith('protected-'));
-    const fields = entries.flatMap(({ selectionTarget: range, properties }) =>
-      range?.start.blockId === range?.end.blockId && range?.start.kind === 'text'
-        ? [{ block: range.start.blockId, start: range.start.offset, end: range.end.offset, name: properties.alias }]
-        : []
-    );
-    const blocks = [...new Set(fields.map(field => field.block))];
-    const blockText = new Map(await Promise.all(blocks.map(async block => {
-      const { node } = await editor.doc.getNode({ kind: 'block', nodeType: 'paragraph', nodeId: block });
-      return [block, node.paragraph.inlines.map(inline => inline.run?.text ?? '').join('')];
-    })));
-    if (revision === editor.host.getDocumentVersion()) snapshot = { revision, fields, blockText };
-  } catch (error) {
-    snapshot = undefined;
-    report('Could not read the linked fields. Reload to try again.', 'blocked');
-    console.error(error);
-  } finally {
-    reading = false;
+async function readFieldBlocks(blockId) {
+  const { doc } = editor;
+  const grouped = new Map();
+  for (let offset = 0; ;) {
+    const page = blockId
+      ? await doc.contentControls.listInRange({ startBlockId: blockId, endBlockId: blockId, offset, limit: 100 })
+      : await doc.contentControls.list({ offset, limit: 100 });
+    for (const { selectionTarget: range, properties } of page.items) {
+      if (!properties.tag?.startsWith('protected-') || range?.start.kind !== 'text' || range.end.kind !== 'text') continue;
+      const block = range.start.blockId;
+      if (block !== range.end.blockId || (blockId && block !== blockId)) continue;
+      const fields = grouped.get(block) ?? [];
+      fields.push({ start: range.start.offset, end: range.end.offset, name: properties.alias });
+      grouped.set(block, fields);
+    }
+    offset += page.items.length;
+    if (!page.items.length || offset >= page.total) break;
   }
+  return new Map(await Promise.all([...grouped].map(async ([block, fields]) => {
+    const { node } = await doc.getNode({ kind: 'block', nodeType: 'paragraph', nodeId: block });
+    const text = node.paragraph.inlines.map(inline => inline.run?.text ?? '').join('');
+    return [block, { fields, text }];
+  })));
+}
+
+function markChangedBlocks(records) {
+  if (!records?.length || records.some(record => !record.changes.length)) {
+    needsFullRefresh = true;
+    return;
+  }
+  for (const { changes } of records) {
+    for (const change of changes) {
+      if ((change.kind === 'text' || change.kind === 'format') && change.blockId) {
+        dirtyBlocks.set(change.blockId, changeSequence);
+      } else {
+        // Structural edits and incomplete records may affect other blocks.
+        needsFullRefresh = true;
+        return;
+      }
+    }
+  }
+}
+
+async function readFields() {
+  const { doc } = editor;
+  while (needsFullRefresh || localChangesPending) {
+    const startedAt = changeSequence;
+    if (needsFullRefresh) {
+      const checkpoint = await doc.changes.snapshot();
+      const fields = await readFieldBlocks();
+      const after = await doc.info();
+      if (startedAt !== changeSequence || checkpoint.revision !== after.revision) continue;
+      fieldCache = fields;
+      cursor = checkpoint.cursor;
+      dirtyBlocks.clear();
+      needsFullRefresh = false;
+      localChangesPending = false;
+    } else if (localChangesPending) {
+      const localStartedAt = localChangeSequence;
+      const result = await doc.changes.list({ ...(cursor ? { after: cursor } : {}), limit: 1000 });
+      cursor = result.cursor;
+      if (result.truncated || result.items.length === 1000) needsFullRefresh = true;
+      else markChangedBlocks(result.items);
+      if (localStartedAt === localChangeSequence) localChangesPending = false;
+    }
+  }
+}
+
+function reportRefreshError(error) {
+  needsFullRefresh = true;
+  report('Could not read the linked fields. Try the edit again.', 'blocked');
+  console.error(error);
+}
+
+async function refreshBlock(block, sequence) {
+  readingBlocks.add(block);
+  try {
+    const refreshed = await readFieldBlocks(block);
+    if (!needsFullRefresh && !localChangesPending && dirtyBlocks.get(block) === sequence) {
+      const entry = refreshed.get(block);
+      if (entry) fieldCache.set(block, entry);
+      else fieldCache.delete(block);
+      dirtyBlocks.delete(block);
+    }
+  } catch (error) {
+    reportRefreshError(error);
+    return;
+  } finally {
+    readingBlocks.delete(block);
+  }
+  void refreshFields();
+}
+
+function refreshFields() {
+  if (refreshPromise) return refreshPromise;
+  if (needsFullRefresh || localChangesPending) {
+    refreshPromise = readFields().then(() => {
+      refreshPromise = undefined;
+      return refreshFields();
+    }, error => {
+      refreshPromise = undefined;
+      reportRefreshError(error);
+    });
+  } else {
+    for (const [block, sequence] of dirtyBlocks) {
+      if (!readingBlocks.has(block)) void refreshBlock(block, sequence);
+    }
+  }
+  return refreshPromise;
 }
 
 function blockInput(event, message) {
   event.preventDefault();
   event.stopImmediatePropagation();
   report(message, 'blocked');
+}
+
+function selectionEndpoints(selection) {
+  const target = selection?.selectionTarget;
+  return target ? JSON.stringify([target.start, target.end]) : null;
+}
+
+function settlePointerSelection(snapshot) {
+  if (pointerSelection?.checked && snapshot.status === 'ready' &&
+      selectionEndpoints(snapshot) === pointerSelection.endpoints) {
+    pointerSelection = undefined;
+    editorRoot.removeAttribute('aria-busy');
+  }
+}
+
+function readPointerSelection() {
+  const pending = pointerSelection;
+  if (!pending?.released || pending.reading) return;
+  pending.reading = true;
+  // Wait until the pointer event has finished dispatching to SuperDoc.
+  setTimeout(async () => {
+    if (pointerSelection !== pending) return;
+    try {
+      const selection = await editor.doc.selection.current();
+      if (pointerSelection !== pending) return;
+      pending.endpoints = selectionEndpoints(selection);
+      pending.checked = true;
+      settlePointerSelection(selectionApi.getSnapshot());
+    } catch (error) {
+      console.error(error);
+    } finally {
+      pending.reading = false;
+    }
+  }, 0);
 }
 
 function deletionRange(text, caret, action) {
@@ -76,31 +237,59 @@ function deletionRange(text, caret, action) {
 function guard(event, action) {
   if (!toggle.checked || !editor || !(event.target instanceof Node) || !editorRoot.contains(event.target)) return;
 
-  // Use the editor host’s synchronous model selection, not window selection or painted bounds.
-  const selection = editor.host.readLiveSelectionSyncSnapshot();
-  if (selection.target?.kind !== 'text') return;
-  if (!snapshot || snapshot.revision !== editor.host.getDocumentVersion()) {
+  if (pointerSelection) {
+    readPointerSelection();
+    blockInput(event, 'The caret is moving. Try the edit again.');
+    return;
+  }
+
+  // The public selection API returns the best-known snapshot synchronously.
+  const selection = selectionApi.current();
+  if (selection?.target?.kind !== 'text') {
+    blockInput(event, 'The editor selection is unavailable. Place the caret and try again.');
+    return;
+  }
+  const { segments } = selection.target;
+  if (needsFullRefresh || localChangesPending || segments.some(({ blockId }) => dirtyBlocks.has(blockId))) {
     void refreshFields();
     blockInput(event, 'Linked field positions are refreshing. Try the edit again.');
     return;
   }
 
   const insertion = action.startsWith('insert');
-  const hit = snapshot.fields.find(field => selection.target.segments.some(({ blockId, range }) => {
-    if (blockId !== field.block) return false;
-    if (range.start !== range.end) return range.start < field.end && range.end > field.start;
+  const hit = segments.map(({ blockId, range }) => {
+    const entry = fieldCache.get(blockId);
+    if (!entry) return undefined;
+    if (range.start !== range.end) {
+      return entry.fields.find(field => range.start < field.end && range.end > field.start);
+    }
     if (insertion) {
       // At exact edges, this prototype errs on the side of protecting the value.
-      return range.start >= field.start && range.start <= field.end;
+      return entry.fields.find(field => range.start >= field.start && range.start <= field.end);
     }
-    if (!action.endsWith('Backward') && !action.endsWith('Forward')) return false;
-    const affected = deletionRange(snapshot.blockText.get(field.block), range.start, action);
-    return affected.start < field.end && affected.end > field.start;
-  }));
+    if (!action.endsWith('Backward') && !action.endsWith('Forward')) return undefined;
+    const affected = deletionRange(entry.text, range.start, action);
+    return entry.fields.find(field => affected.start < field.end && affected.end > field.start);
+  }).find(Boolean);
 
   if (hit) blockInput(event, 'Blocked · This edit would change “' + hit.name + '”.');
   else report('Allowed · This edit leaves linked values intact.');
 }
+
+window.addEventListener('pointerdown', event => {
+  if (!editor || !event.isPrimary || event.button !== 0 || !(event.target instanceof Node) || !editorRoot.contains(event.target)) return;
+  pointerSelection = { id: event.pointerId, released: false, reading: false, checked: false };
+  editorRoot.setAttribute('aria-busy', 'true');
+}, { capture: true });
+
+function finishPointerSelection(event) {
+  if (!pointerSelection || pointerSelection.id !== event.pointerId) return;
+  pointerSelection.released = true;
+  readPointerSelection();
+}
+
+window.addEventListener('pointerup', finishPointerSelection, { capture: true });
+window.addEventListener('pointercancel', finishPointerSelection, { capture: true });
 
 window.addEventListener('keydown', event => {
   if (event.isComposing) return;
@@ -134,25 +323,45 @@ toggle.addEventListener('change', () => {
 try {
   const response = await fetch(sampleUrl);
   if (!response.ok) throw new Error('Sample document could not be loaded.');
-  const file = new File([await response.blob()], 'linked-fields.docx');
+  const file = new File([await response.blob()], sampleName);
   new SuperDoc({
     selector: '#editor',
     toolbar: '#toolbar',
-    document: { data: file },
+    document: { data: file, ...(collaboration ? { id: room, collaboration } : {}) },
+    ...(collaboration ? { user: { name, email: name === 'Editor A' ? 'editor-a@example.test' : 'editor-b@example.test' } } : {}),
     documentMode: 'editing',
     telemetry: { enabled: false },
     async onReady({ superdoc }) {
       editor = superdoc.activeEditor;
+      selectionApi = superdoc.ui.selection;
+      selectionApi.observe(settlePointerSelection);
+      superdoc.ui.document.onChange(change => {
+        if (change.cause !== 'remote') return;
+        changeSequence += 1;
+        markChangedBlocks(change.records);
+        void refreshFields();
+      });
       await refreshFields();
-      if (!snapshot) return;
+      if (needsFullRefresh) return;
       toggle.disabled = false;
       report('Guard on. Linked values are protected.');
       // Exposed for the local browser verification.
       window.demoEditor = editor;
       window.demoSuperdoc = superdoc;
     },
-    onEditorUpdate() {
-      if (editor) void refreshFields();
+    onEditorUpdate({ isRemote }) {
+      if (!editor || isRemote) return;
+      changeSequence += 1;
+      localChangeSequence += 1;
+      localChangesPending = true;
+      void refreshFields();
+    },
+    onCollaborationReady() {
+      if (room) roomStatus.textContent = 'Connected as ' + name;
+    },
+    onException({ error }) {
+      if (room) roomStatus.textContent = 'Could not connect as ' + name + '.';
+      report(String(error), 'blocked');
     },
     onContentError({ error }) {
       report(String(error), 'blocked');
